@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Network errors that are unlikely to be transient (DNS failures, unreachable
+  networks, permission errors, TLS certificate errors, and invalid URLs) now
+  raise `HttpError` immediately instead of retrying with backoff for several
+  minutes, e.g. when running in a sandbox without network access.
 - `HttpError.json()` now decompresses gzip-compressed error bodies instead of
   raising `UnicodeDecodeError`.
 - Creating an `HttpError` no longer raises (e.g. `EOFError`) when a
