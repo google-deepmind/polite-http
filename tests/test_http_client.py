@@ -240,9 +240,7 @@ def _patch_urlopen_to_raise(monkeypatch, exc):
             id="dns_eai_noname",
         ),
         pytest.param(
-            urllib.error.URLError(
-                OSError(errno.ENETUNREACH, "Network is unreachable")
-            ),
+            urllib.error.URLError(OSError(errno.ENETUNREACH, "Network is unreachable")),
             id="network_unreachable",
         ),
         pytest.param(

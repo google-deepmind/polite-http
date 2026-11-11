@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-11-10
+
 ### Added
 
 - `HttpError.text`, the error body decoded as UTF-8 and decompressed first if it
@@ -71,7 +73,8 @@ Derived from the `http_client.py` module in
 [google-deepmind/science-skills](https://github.com/google-deepmind/science-skills)
 (Apache License 2.0). See [`NOTICE`](NOTICE).
 
-[Unreleased]: https://github.com/google-deepmind/polite-http/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/google-deepmind/polite-http/compare/v0.1.4...HEAD
+[0.1.4]: https://github.com/google-deepmind/polite-http/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/google-deepmind/polite-http/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/google-deepmind/polite-http/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/google-deepmind/polite-http/compare/v0.1.0...v0.1.1
