@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Rate-limit lock files now store Unix epoch (`time.time()`) reservations with a
+  `written_at` timestamp in a versioned lock file (`polite-http-v2_<host>.lock`)
+  instead of raw `time.monotonic()` values. This prevents stale lock files left
+  in persistent temp directories (such as Windows `%TEMP%`) from hanging
+  requests for days after an OS reboot, recovers gracefully from backward
+  system-clock jumps or corrupt and far-future lock files, and avoids
+  interfering with older `polite-http` processes sharing the same lock
+  directory.
+
 ## [0.1.4] - 2026-11-10
 
 ### Added
