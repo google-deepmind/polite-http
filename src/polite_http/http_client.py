@@ -69,7 +69,6 @@ import gzip
 import http.client
 import json
 import logging
-import math
 import os
 import random
 import re
@@ -165,108 +164,57 @@ _NON_RETRYABLE_ERRNOS: frozenset[int] = frozenset(
     {errno.ENETUNREACH, errno.EACCES, errno.EPERM}
 )
 
-# Lock-file format version suffix.  Bumping this avoids mixing v2 wall-clock
-# reservations with <=0.1.4 lock files, which stored raw `time.monotonic()`
-# values in ``polite-http-<hostname>.lock`` (writing a ~1.8e9 Unix epoch
-# timestamp into a v1 file would make a co-running <=0.1.4 client sleep for
-# decades).  The underscore separator in ``polite-http-v2_<hostname>.lock``
-# prevents collisions with legacy v1 hostnames starting with ``v2-``.
-_LOCK_FORMAT_VERSION: str = "v2"
-
-# Tolerance (seconds) for minor cross-core / NTP wall-clock jitter when
-# checking whether a lock file's `written_at` timestamp is in the future.
-_MAX_CLOCK_SKEW_SECS: float = 1.0
-
-# Default upper bound (seconds) on how far ahead of `time.time()` a persisted
-# reservation may sit before being discarded as corrupt or tampered.
-_DEFAULT_MAX_RESERVATION_AHEAD_SECS: float = 600.0
-
-# Headroom (seconds) added above `backoff_max + jitter` when `HttpClient`
-# derives `max_reservation_ahead`, absorbing clock skew and concurrent waiters.
-_RESERVATION_HEADROOM_SECS: float = 60.0
-
 
 class _RateLimiter:
-    r"""Enforces a minimum interval between requests.
+    """Enforces a minimum interval between requests.
 
     Uses a shared lock file so multiple processes respect the same rate limit
     (the lock file path is derived from the hostname, e.g.
-    ``/tmp/polite-http-v2_ncbi.nlm.nih.gov.lock``).  The cross-process lock
-    works on POSIX (``fcntl``) and Windows (``msvcrt``).  On the rare platform
-    that provides neither, it falls back to a best-effort, in-process timer.
+    ``/tmp/polite-http-ncbi.nlm.nih.gov.lock``).  The cross-process lock works
+    on POSIX (``fcntl``) and Windows (``msvcrt``).  On the rare platform that
+    provides neither, it falls back to a best-effort, in-process timer.
 
-    The lock file holds a *reservation* as two ASCII Unix-epoch (`time.time()`)
-    floats terminated by a newline: ``"<slot> <written_at>\n"``, where `slot`
-    is the wall-clock time of the most recently granted request slot and
-    `written_at` is when that reservation was recorded.  Using Unix epoch time
-    rather than `time.monotonic()` prevents stale lock files left in persistent
-    temp directories (such as Windows ``%TEMP%``) from hanging requests for days
-    after an OS reboot, while `written_at` lets callers detect and ignore
-    reservations from before a backward system-clock jump.  An upper bound
-    (`max_reservation_ahead`) also guards against corrupt or tampered far-future
-    slots; very low-QPS queues deeper than `max_reservation_ahead * qps`
-    concurrent waiters will reset rather than latching a multi-year stall.
-
-    A caller takes the lock only long enough to read the reservation, compute
-    its own slot, and write it back; the actual sleep happens *after* the lock
-    is released, timed against `time.monotonic()` so clock adjustments during
-    the sleep cannot stretch or shorten the delay.  This matters for retry
+    The lock file holds a *reservation*: the `time.monotonic()` value of the
+    most recently granted request slot.  A caller takes the lock only long
+    enough to read that value, compute its own slot, and write it back; the
+    actual sleep happens *after* the lock is released.  This matters for retry
     back-off: several processes that all received a 429 sleep their back-off
     concurrently rather than queueing behind one another on the lock and
     stacking their delays end to end.  Because a back-off is written into the
     shared reservation, it also pauses the other processes for that host,
     which is what a server asking for `Retry-After` wants.
 
+    `time.monotonic()` is system-wide on every supported platform, so the
+    value is comparable across processes on the same host.
+
     Example:
       limiter = _RateLimiter('ncbi.nlm.nih.gov', qps=10)
     """
 
-    def __init__(
-        self,
-        hostname: str,
-        qps: float,
-        *,
-        max_reservation_ahead: float = _DEFAULT_MAX_RESERVATION_AHEAD_SECS,
-    ):
+    def __init__(self, hostname: str, qps: float):
         """Initialize rate limiter.
 
         Args:
           hostname: Hostname of the API.
           qps: Maximum queries per second.
-          max_reservation_ahead: Maximum seconds ahead of `time.time()` a
-            persisted reservation may sit before being discarded as corrupt.
         """
-        if not (math.isfinite(qps) and qps > 0) or not math.isfinite(1.0 / qps):
-            raise ValueError(f"qps must be finite and positive, got {qps!r}")
-        if not (math.isfinite(max_reservation_ahead) and max_reservation_ahead > 0):
-            raise ValueError(
-                "max_reservation_ahead must be finite and positive,"
-                f" got {max_reservation_ahead!r}"
-            )
+        if qps <= 0:
+            raise ValueError(f"qps must be positive, got {qps!r}")
         self._min_interval = 1.0 / qps
-        self._max_reservation_ahead = max_reservation_ahead
-        self._lock_file = os.path.join(
-            _lock_dir(), f"{PROJECT_NAME}-{_LOCK_FORMAT_VERSION}_{hostname}.lock"
-        )
+        self._lock_file = os.path.join(_lock_dir(), f"{PROJECT_NAME}-{hostname}.lock")
         # Used only when no cross-process file lock is available.
-        self._last_slot: float | None = None
+        self._last_slot = 0.0
 
-    def wait(self, min_sleep: float = 0.0) -> None:
+    def wait(self, min_sleep: float = 0.0):
         """Block until the next request is allowed.
 
         Args:
           min_sleep: Additional minimum sleep in seconds.  The actual delay is
-            `max(rate_limit_gap, min_sleep)`, which lets callers fold retry
-            back-off into the same call.
-
-        Raises:
-          ValueError: If `min_sleep` is not finite.
+            `max(rate_limit_gap, min_sleep)`, which lets callers fold retry back-off
+            into the same call.
         """
-        if not math.isfinite(min_sleep):
-            raise ValueError(f"min_sleep must be finite, got {min_sleep!r}")
         if not _HAS_FILE_LOCK:  # pragma: no cover - rare sandboxed runtimes
-            now = time.monotonic()
-            slot = self._reserve(self._last_slot, min_sleep, now)
+            slot = self._reserve(self._last_slot, min_sleep)
             self._last_slot = slot
             self._sleep_until(slot)
             return
@@ -279,111 +227,27 @@ class _RateLimiter:
             _lock(f)
             try:
                 f.seek(0)
-                content = f.read()
-                wall_now = time.time()
-                mono_now = time.monotonic()
-                last_slot = self._parse_lock(content, wall_now, min_sleep)
-                slot_wall = self._reserve(last_slot, min_sleep, wall_now)
+                content = f.read().strip()
+                last_slot = float(content) if content else 0.0
+                slot = self._reserve(last_slot, min_sleep)
                 f.seek(0)
                 f.truncate()
-                f.write(f"{slot_wall!r} {wall_now!r}\n".encode("ascii"))
+                f.write(repr(slot).encode("ascii"))
                 f.flush()
-                mono_deadline = mono_now + (slot_wall - wall_now)
             finally:
                 _unlock(f)
         # Sleep with the lock released so other callers can take their own
         # reservations (and sleep) concurrently.
-        self._sleep_until(mono_deadline)
+        self._sleep_until(slot)
 
-    def _parse_lock(
-        self,
-        content: bytes,
-        wall_now: float,
-        min_sleep: float = 0.0,
-    ) -> float | None:
-        """Parse a lock file reservation, returning `None` if unusable.
-
-        Returns `None` silently when the file is empty (initial creation).
-        Logs a warning and returns `None` when the file is truncated (missing
-        its trailing newline), malformed, contains non-finite values, appears
-        to come from before a backward system-clock jump
-        (`written_at > wall_now + _MAX_CLOCK_SKEW_SECS`), is inconsistent
-        (`last_slot < written_at`), or sits implausibly far in the future.
-        """
-        if not content:
-            return None
-        if not content.endswith(b"\n"):
-            logging.warning(
-                "Resetting truncated rate-limit lock file %s", self._lock_file
-            )
-            return None
-        parts = content.split()
-        if len(parts) != 2:
-            logging.warning(
-                "Resetting malformed rate-limit lock file %s", self._lock_file
-            )
-            return None
-        try:
-            last_slot = float(parts[0])
-            written_at = float(parts[1])
-        except ValueError:
-            logging.warning(
-                "Resetting malformed rate-limit lock file %s", self._lock_file
-            )
-            return None
-        if not (math.isfinite(last_slot) and math.isfinite(written_at)):
-            logging.warning(
-                "Resetting rate-limit lock file %s with non-finite values"
-                " (slot=%r, written_at=%r)",
-                self._lock_file,
-                last_slot,
-                written_at,
-            )
-            return None
-        if written_at > wall_now + _MAX_CLOCK_SKEW_SECS:
-            logging.warning(
-                "Resetting rate-limit lock file %s after backward wall-clock jump"
-                " (written_at %.1fs ahead of current wall clock)",
-                self._lock_file,
-                written_at - wall_now,
-            )
-            return None
-        if last_slot < written_at:
-            logging.warning(
-                "Resetting inconsistent rate-limit lock file %s"
-                " (slot %.1fs earlier than written_at)",
-                self._lock_file,
-                written_at - last_slot,
-            )
-            return None
-        safe_min_sleep = min_sleep if math.isfinite(min_sleep) else 0.0
-        max_ahead = max(self._max_reservation_ahead, self._min_interval, safe_min_sleep)
-        if last_slot > wall_now + max_ahead:
-            logging.warning(
-                "Resetting far-future rate-limit lock file %s"
-                " (%.1fs ahead, limit %.1fs)",
-                self._lock_file,
-                last_slot - wall_now,
-                max_ahead,
-            )
-            return None
-        return last_slot
-
-    def _reserve(
-        self,
-        last_slot: float | None,
-        min_sleep: float,
-        now: float,
-    ) -> float:
-        """Return the timestamp of the next request slot.
+    def _reserve(self, last_slot: float, min_sleep: float) -> float:
+        """Return the monotonic time of the next request slot.
 
         The slot is the later of the rate-limit gap after `last_slot` and
-        `min_sleep` from `now`, i.e. `now + max(rate_limit_gap, min_sleep)`.
+        `min_sleep` from now, i.e. `now + max(rate_limit_gap, min_sleep)`.
         """
-        earliest = now + min_sleep if min_sleep > 0 else now
-        if last_slot is not None:
-            earliest = max(earliest, last_slot + self._min_interval)
-        return earliest
+        now = time.monotonic()
+        return max(last_slot + self._min_interval, now + min_sleep, now)
 
     @staticmethod
     def _sleep_until(slot: float) -> None:
@@ -718,19 +582,7 @@ class HttpClient:
         self.user_agent = user_agent or os.environ.get(USER_AGENT_ENV_VAR, "")
         self.retryable_status_codes = retryable_status_codes
         self.default_headers = default_headers or {}
-        safe_backoff = (
-            backoff_max if math.isfinite(backoff_max) and backoff_max > 0.0 else 0.0
-        )
-        safe_jitter = jitter if math.isfinite(jitter) and jitter > 0.0 else 0.0
-        backoff_budget = safe_backoff + safe_jitter + _RESERVATION_HEADROOM_SECS
-        max_ahead = (
-            max(_DEFAULT_MAX_RESERVATION_AHEAD_SECS, backoff_budget)
-            if math.isfinite(backoff_budget)
-            else _DEFAULT_MAX_RESERVATION_AHEAD_SECS
-        )
-        self._limiter = _RateLimiter(
-            self.hostname, qps=qps, max_reservation_ahead=max_ahead
-        )
+        self._limiter = _RateLimiter(self.hostname, qps=qps)
         self._next_min_sleep = 0.0
         self._referer = referer
 
