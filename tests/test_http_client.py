@@ -24,6 +24,7 @@ import errno
 import gzip
 import http.client
 import json
+import logging
 import socket
 import ssl
 import threading
@@ -515,3 +516,305 @@ def test_rate_limiter_backoff_pauses_other_callers(tmp_path, monkeypatch):
 def test_rate_limiter_rejects_non_positive_qps():
     with pytest.raises(ValueError):
         _RateLimiter("example.com", qps=0)
+
+
+@pytest.mark.parametrize(
+    "bad_qps", [-1.0, float("nan"), float("inf"), float("-inf"), 1e-320]
+)
+def test_rate_limiter_rejects_invalid_qps(bad_qps):
+    with pytest.raises(ValueError):
+        _RateLimiter("example.com", qps=bad_qps)
+
+
+@pytest.mark.parametrize("bad_min_sleep", [float("nan"), float("inf"), float("-inf")])
+def test_rate_limiter_rejects_non_finite_min_sleep(
+    tmp_path, monkeypatch, bad_min_sleep
+):
+    monkeypatch.setenv("POLITE_HTTP_LOCK_DIR", str(tmp_path))
+    limiter = _RateLimiter("nonfinite-sleep.example.com", qps=10.0)
+    with pytest.raises(ValueError):
+        limiter.wait(min_sleep=bad_min_sleep)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "bad_max_ahead", [0.0, -5.0, float("nan"), float("inf"), float("-inf")]
+)
+def test_rate_limiter_rejects_invalid_max_reservation_ahead(bad_max_ahead):
+    with pytest.raises(ValueError):
+        _RateLimiter("example.com", qps=1.0, max_reservation_ahead=bad_max_ahead)
+
+
+def test_rate_limiter_does_not_hang_after_reboot(tmp_path, monkeypatch):
+    # Before reboot: host has been up for 5 days (time.monotonic() == 432000s).
+    # After reboot 30s later: time.monotonic() resets near 0 while the lock
+    # file still exists in a persistent temp directory (e.g. Windows %TEMP%).
+    monkeypatch.setenv("POLITE_HTTP_LOCK_DIR", str(tmp_path))
+    clock = {"wall": 1_700_000_000.0, "mono": 432_000.0}
+    monkeypatch.setattr(time, "time", lambda: clock["wall"])
+    monkeypatch.setattr(time, "monotonic", lambda: clock["mono"])
+    sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+
+    _RateLimiter("reboot.example.com", qps=10.0).wait()
+    assert sleeps == []
+
+    # Simulate reboot: wall clock advances 30s, monotonic clock restarts near 0.
+    clock["wall"] += 30.0
+    clock["mono"] = 10.0
+
+    _RateLimiter("reboot.example.com", qps=10.0).wait()
+    assert sleeps == []
+
+
+def test_rate_limiter_ignores_stale_v1_lock_file_and_leaves_it_untouched(
+    tmp_path, monkeypatch
+):
+    # A v1 lock file written by polite-http <=0.1.4 (raw time.monotonic()) must
+    # neither stall a v2 client nor be overwritten with a Unix epoch timestamp
+    # (which would make a co-running <=0.1.4 client sleep for decades).
+    monkeypatch.setenv("POLITE_HTTP_LOCK_DIR", str(tmp_path))
+    legacy_lock = tmp_path / "polite-http-legacy.example.com.lock"
+    legacy_lock.write_bytes(b"432000.0")
+
+    monkeypatch.setattr(time, "time", lambda: 1_700_000_000.0)
+    monkeypatch.setattr(time, "monotonic", lambda: 10.0)
+    sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+
+    _RateLimiter("legacy.example.com", qps=10.0).wait()
+    assert sleeps == []
+    assert legacy_lock.read_bytes() == b"432000.0"
+
+
+def test_rate_limiter_v2_underscore_avoids_v1_v2_prefix_collision(
+    tmp_path, monkeypatch
+):
+    # A legacy v1 lock file for `v2-api.example.com` is named
+    # `polite-http-v2-api.example.com.lock`.  Using `_` in v2 ensures a v2
+    # client for `api.example.com` writes `polite-http-v2_api.example.com.lock`
+    # and never collides with the legacy file.
+    monkeypatch.setenv("POLITE_HTTP_LOCK_DIR", str(tmp_path))
+    legacy_v2_prefix_lock = tmp_path / "polite-http-v2-api.example.com.lock"
+    legacy_v2_prefix_lock.write_bytes(b"432000.0")
+
+    monkeypatch.setattr(time, "time", lambda: 1_700_000_000.0)
+    monkeypatch.setattr(time, "monotonic", lambda: 10.0)
+    sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+
+    _RateLimiter("api.example.com", qps=10.0).wait()
+    assert sleeps == []
+    assert legacy_v2_prefix_lock.read_bytes() == b"432000.0"
+    assert (tmp_path / "polite-http-v2_api.example.com.lock").exists()
+
+
+def test_rate_limiter_recovers_from_backward_clock_jump(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("POLITE_HTTP_LOCK_DIR", str(tmp_path))
+    clock = {"wall": 1_700_003_600.0, "mono": 100.0}
+    monkeypatch.setattr(time, "time", lambda: clock["wall"])
+    monkeypatch.setattr(time, "monotonic", lambda: clock["mono"])
+    sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+
+    limiter = _RateLimiter("clockjump.example.com", qps=10.0)
+    with caplog.at_level(logging.WARNING):
+        limiter.wait()
+    assert sleeps == []
+    assert caplog.records == []
+
+    # System wall clock jumps backward by 1 hour.
+    clock["wall"] -= 3_600.0
+    clock["mono"] += 1.0
+
+    with caplog.at_level(logging.WARNING):
+        limiter.wait()
+    assert sleeps == []
+    assert len(caplog.records) == 1
+    assert limiter._lock_file in caplog.text
+    assert "backward wall-clock jump" in caplog.text
+
+
+def test_rate_limiter_sleep_unaffected_by_wall_clock_jump(tmp_path, monkeypatch):
+    monkeypatch.setenv("POLITE_HTTP_LOCK_DIR", str(tmp_path))
+    clock = {"wall": 1_700_000_000.0, "mono": 100.0}
+    monkeypatch.setattr(time, "time", lambda: clock["wall"])
+    monkeypatch.setattr(time, "monotonic", lambda: clock["mono"])
+    sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+
+    real_unlock = polite_http.http_client._unlock
+
+    def unlock_and_jump_clock(f):
+        real_unlock(f)
+        # System wall clock jumps backward by 1 hour right after the lock write.
+        clock["wall"] -= 3_600.0
+        clock["mono"] += 0.1
+
+    monkeypatch.setattr(polite_http.http_client, "_unlock", unlock_and_jump_clock)
+
+    _RateLimiter("monosleep.example.com", qps=10.0).wait(min_sleep=0.5)
+    assert len(sleeps) == 1
+    assert sleeps[0] == pytest.approx(0.4)
+
+
+def test_rate_limiter_tolerates_minor_clock_jitter(tmp_path, monkeypatch):
+    monkeypatch.setenv("POLITE_HTTP_LOCK_DIR", str(tmp_path))
+    clock = {"wall": 1_700_000_000.0, "mono": 100.0}
+    monkeypatch.setattr(time, "time", lambda: clock["wall"])
+    monkeypatch.setattr(time, "monotonic", lambda: clock["mono"])
+    sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+
+    _RateLimiter("jitter.example.com", qps=2.0).wait()
+    assert sleeps == []
+
+    # Minor 50ms backward wall-clock jitter is within tolerance, so the 0.5s
+    # rate-limit interval is still respected instead of reset.
+    clock["wall"] -= 0.05
+    clock["mono"] += 0.01
+
+    _RateLimiter("jitter.example.com", qps=2.0).wait()
+    assert len(sleeps) == 1
+    assert sleeps[0] == pytest.approx(0.55)
+
+
+@pytest.mark.parametrize(
+    ("corrupt_bytes", "expected_reason"),
+    [
+        (b"", None),
+        (b"1700000010.0 1700", "truncated"),
+        (b"1700000000.0 1700000000.0", "truncated"),
+        (b"not-a-float\n", "malformed"),
+        (b"not a-float\n", "malformed"),
+        (b"123.4\n", "malformed"),
+        (b"nan 1700000000.0\n", "non-finite"),
+        (b"inf 1700000000.0\n", "non-finite"),
+        (b"1700000000.0 inf\n", "non-finite"),
+        (b"1699999999.0 1700000000.0\n", "inconsistent"),
+    ],
+)
+def test_rate_limiter_recovers_from_corrupt_lock_file(
+    tmp_path, monkeypatch, caplog, corrupt_bytes, expected_reason
+):
+    monkeypatch.setenv("POLITE_HTTP_LOCK_DIR", str(tmp_path))
+    monkeypatch.setattr(time, "time", lambda: 1_700_000_000.0)
+    monkeypatch.setattr(time, "monotonic", lambda: 100.0)
+    sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+
+    limiter = _RateLimiter("corrupt.example.com", qps=10.0)
+    with open(limiter._lock_file, "wb") as f:
+        f.write(corrupt_bytes)
+
+    with caplog.at_level(logging.WARNING):
+        limiter.wait()
+    assert sleeps == []
+    if expected_reason is None:
+        assert caplog.records == []
+    else:
+        assert len(caplog.records) == 1
+        assert limiter._lock_file in caplog.text
+        assert expected_reason in caplog.text
+
+
+def test_rate_limiter_resets_far_future_lock_file(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("POLITE_HTTP_LOCK_DIR", str(tmp_path))
+    monkeypatch.setattr(time, "time", lambda: 1_700_000_000.0)
+    monkeypatch.setattr(time, "monotonic", lambda: 100.0)
+    sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+
+    limiter = _RateLimiter("future.example.com", qps=10.0)
+    with open(limiter._lock_file, "wb") as f:
+        f.write(b"2700000000.0 1700000000.0\n")
+
+    with caplog.at_level(logging.WARNING):
+        limiter.wait()
+    assert sleeps == []
+    assert len(caplog.records) == 1
+    assert limiter._lock_file in caplog.text
+    assert "far-future" in caplog.text
+    with open(limiter._lock_file, "rb") as f:
+        assert f.read() == b"1700000000.0 1700000000.0\n"
+
+
+def test_rate_limiter_preserves_reservation_within_max_reservation_ahead(
+    tmp_path, monkeypatch, caplog
+):
+    monkeypatch.setenv("POLITE_HTTP_LOCK_DIR", str(tmp_path))
+    monkeypatch.setattr(time, "time", lambda: 1_700_000_000.0)
+    monkeypatch.setattr(time, "monotonic", lambda: 100.0)
+    sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+
+    limiter = _RateLimiter("within-bound.example.com", qps=10.0)
+    with open(limiter._lock_file, "wb") as f:
+        f.write(b"1700000300.0 1700000000.0\n")
+
+    with caplog.at_level(logging.WARNING):
+        limiter.wait()
+    assert len(sleeps) == 1
+    assert sleeps[0] == pytest.approx(300.1)
+    assert caplog.records == []
+
+
+def test_rate_limiter_low_qps_respects_min_interval_above_max_ahead(
+    tmp_path, monkeypatch, caplog
+):
+    monkeypatch.setenv("POLITE_HTTP_LOCK_DIR", str(tmp_path))
+    monkeypatch.setattr(time, "time", lambda: 1_700_000_000.0)
+    monkeypatch.setattr(time, "monotonic", lambda: 100.0)
+    sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+
+    # min_interval is 1000s (> 600s default max_reservation_ahead), so a slot
+    # 800s ahead is still preserved.
+    limiter = _RateLimiter("lowqps-bound.example.com", qps=0.001)
+    with open(limiter._lock_file, "wb") as f:
+        f.write(b"1700000800.0 1700000000.0\n")
+
+    with caplog.at_level(logging.WARNING):
+        limiter.wait()
+    assert len(sleeps) == 1
+    assert sleeps[0] == pytest.approx(1800.0)
+    assert caplog.records == []
+
+
+def test_rate_limiter_parse_lock_guards_non_finite_min_sleep():
+    limiter = _RateLimiter("parse-nonfinite.example.com", qps=10.0)
+    raw = b"2700000000.0 1700000000.0\n"
+    assert limiter._parse_lock(raw, 1_700_000_000.0, float("inf")) is None
+    assert limiter._parse_lock(raw, 1_700_000_000.0, float("nan")) is None
+
+
+def test_http_client_scales_max_reservation_ahead_with_backoff_max():
+    client = HttpClient("https://example.com/", qps=1, backoff_max=1800.0, jitter=1.0)
+    assert client._limiter._max_reservation_ahead >= 1861.0
+
+
+@pytest.mark.parametrize(
+    ("backoff_max", "jitter"),
+    [
+        (float("inf"), 0.5),
+        (float("nan"), 0.5),
+        (-5.0, 0.5),
+        (1e308, 1e308),
+    ],
+)
+def test_http_client_handles_non_finite_or_overflowing_backoff_max(backoff_max, jitter):
+    client = HttpClient(
+        "https://example.com/", qps=1, backoff_max=backoff_max, jitter=jitter
+    )
+    assert client._limiter._max_reservation_ahead == 600.0
+
+
+def test_rate_limiter_first_request_does_not_wait_on_low_qps(tmp_path, monkeypatch):
+    monkeypatch.setenv("POLITE_HTTP_LOCK_DIR", str(tmp_path))
+    monkeypatch.setattr(time, "time", lambda: 0.5)
+    monkeypatch.setattr(time, "monotonic", lambda: 0.5)
+    sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+
+    _RateLimiter("lowqps.example.com", qps=0.01).wait()
+    assert sleeps == []
