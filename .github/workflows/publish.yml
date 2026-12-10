@@ -1,19 +1,38 @@
 name: Publish to PyPI
 
 on:
-  release:
-    types: [published]
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: publish-main
+  cancel-in-progress: false
+
 jobs:
   build:
     name: Build distribution
     runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_run' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.conclusion == 'success')
+    outputs:
+      should_release: ${{ steps.release_check.outputs.should_release }}
+      version: ${{ steps.release_check.outputs.version }}
+      target_sha: ${{ steps.release_check.outputs.target_sha }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
 
       - name: Install uv
         uses: astral-sh/setup-uv@v7
@@ -32,12 +51,94 @@ jobs:
           name: dist
           path: dist/*
 
+      - name: Check whether to create release and publish
+        id: release_check
+        env:
+          IS_GREEN_MAIN_PUSH: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.conclusion == 'success' }}
+          TARGET_SHA: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "${IS_GREEN_MAIN_PUSH}" != "true" ]; then
+            echo "Not a successful main push CI run; skipping release and publish."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          version=$(uv run --no-project python -c '
+          import re, sys, tomllib
+          with open("pyproject.toml", "rb") as f:
+              v = tomllib.load(f)["project"]["version"]
+          if not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", v):
+              sys.exit(f"Invalid project.version: {v!r}")
+          print(v)
+          ')
+          existing_tag=$(git ls-remote --tags origin "refs/tags/v${version}")
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "target_sha=${TARGET_SHA}" >> "$GITHUB_OUTPUT"
+          if [ -n "${existing_tag}" ]; then
+            echo "Tag v${version} already exists; skipping release and publish."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Tag v${version} not found; proceeding with release and publish."
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  release:
+    name: Create GitHub Release
+    needs: build
+    if: needs.build.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write  # Required to create the GitHub Release and tag.
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.build.outputs.target_sha }}
+
+      - name: Extract release notes from CHANGELOG.md
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 -c '
+          import os, pathlib, sys
+          version = os.environ["VERSION"]
+          header_prefix = f"## [{version}]"
+          lines = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8").splitlines()
+          in_section = False
+          section_lines = []
+          for line in lines:
+              stripped = line.strip()
+              if not in_section:
+                  if stripped == header_prefix or stripped.startswith(header_prefix + " "):
+                      in_section = True
+                  continue
+              if stripped.startswith("## "):
+                  break
+              section_lines.append(line)
+          if not in_section:
+              sys.exit(f"CHANGELOG.md is missing a {header_prefix!r} section.")
+          notes = "\n".join(section_lines).strip()
+          if not notes:
+              sys.exit(f"CHANGELOG.md section {header_prefix!r} is empty.")
+          pathlib.Path("release_notes.md").write_text(notes + "\n", encoding="utf-8")
+          '
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+          TARGET_SHA: ${{ needs.build.outputs.target_sha }}
+        run: |
+          gh release create "v${VERSION}" \
+            --target "${TARGET_SHA}" \
+            --title "v${VERSION}" \
+            --notes-file release_notes.md
+
   publish:
     name: Publish to PyPI
-    needs: build
+    needs: [build, release]
+    if: needs.build.outputs.should_release == 'true'
     runs-on: ubuntu-latest
-    # Only publish from a GitHub Release (not manual dispatch test builds).
-    if: github.event_name == 'release'
     environment:
       name: pypi
       url: https://pypi.org/project/polite-http/

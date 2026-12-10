@@ -32,17 +32,22 @@ uv run mypy                # type-check
   (Test/lint/type tooling lives in the `dev` optional dependency group.)
 - Add tests for new behaviour. The suite uses a tiny in-process HTTP server, so
   tests should not reach the network.
-- Update `CHANGELOG.md` under the `Unreleased` heading.
+- Update `CHANGELOG.md` under the `## [Unreleased]` heading (create it at the
+  top if absent).
 - Follow the existing code style (enforced by `ruff format`).
 
 ## Releasing (maintainers)
 
 1. Bump `version` in `pyproject.toml` and `__version__` in
-   `src/polite_http/__init__.py`.
-2. Move the `Unreleased` changelog entries under a new version heading.
-3. Tag and create a GitHub Release (e.g. `v0.1.0`). The
-   [`publish`](.github/workflows/publish.yml) workflow builds the
-   distributions and uploads them to PyPI via Trusted Publishing.
+   `src/polite_http/__init__.py` to the next `X.Y.Z` release.
+2. Replace the `## [Unreleased]` heading in `CHANGELOG.md` with
+   `## [X.Y.Z] - YYYY-MM-DD` (so GitHub `main` has no empty `Unreleased`
+   section) and add the `[X.Y.Z]` release/compare link at the bottom.
+3. Once the version bump lands, release automation pushes the `Release vX.Y.Z`
+   commit to GitHub `main`, which runs [`CI`](.github/workflows/ci.yml). Once
+   `CI` passes, the [`publish`](.github/workflows/publish.yml) workflow builds
+   the distributions, creates the `vX.Y.Z` GitHub Release populated from
+   `CHANGELOG.md`, and uploads the distributions to PyPI via Trusted Publishing.
 
 ## License
 

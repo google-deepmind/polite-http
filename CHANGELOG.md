@@ -5,7 +5,7 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.5] - 2026-12-10
 
 ### Fixed
 
@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   interfering with older `polite-http` processes sharing the same lock
   directory.
 
-## [0.1.4] - 2026-11-10
+## 0.1.4 - 2026-11-10
 
 ### Added
 
@@ -36,7 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Creating an `HttpError` no longer raises (e.g. `EOFError`) when a
   gzip-compressed error body is truncated or corrupt.
 
-## [0.1.3] - 2026-09-10
+## 0.1.3 - 2026-09-10
 
 ### Fixed
 
@@ -46,7 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Relaxed rate limiter concurrency assertion in tests to accommodate timer resolution
   and scheduler variance on Windows CI runners.
 
-## [0.1.2] - 2026-09-04
+## 0.1.2 - 2026-09-04
 
 ### Changed
 
@@ -54,7 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was rewritten, so the PyPI provenance attestation references a commit
   that exists in the repository.
 
-## [0.1.1] - 2026-09-03
+## 0.1.1 - 2026-09-03
 
 ### Fixed
 
@@ -65,7 +65,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   delays end to end. A back-off still pauses other processes for the same
   host until it elapses.
 
-## [0.1.0] - 2026-06-16
+## 0.1.0 - 2026-06-16
 
 ### Added
 
@@ -84,9 +84,4 @@ Derived from the `http_client.py` module in
 [google-deepmind/science-skills](https://github.com/google-deepmind/science-skills)
 (Apache License 2.0). See [`NOTICE`](NOTICE).
 
-[Unreleased]: https://github.com/google-deepmind/polite-http/compare/v0.1.4...HEAD
-[0.1.4]: https://github.com/google-deepmind/polite-http/compare/v0.1.3...v0.1.4
-[0.1.3]: https://github.com/google-deepmind/polite-http/compare/v0.1.2...v0.1.3
-[0.1.2]: https://github.com/google-deepmind/polite-http/compare/v0.1.1...v0.1.2
-[0.1.1]: https://github.com/google-deepmind/polite-http/compare/v0.1.0...v0.1.1
-[0.1.0]: https://github.com/google-deepmind/polite-http/releases/tag/v0.1.0
+[0.1.5]: https://github.com/google-deepmind/polite-http/releases/tag/v0.1.5
